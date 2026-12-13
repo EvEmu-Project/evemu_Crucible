@@ -43,11 +43,18 @@
 PyRep *MarketDB::GetStationAsks(uint32 stationID) {
     DBQueryResult res;
     if (!sDatabase.RunQuery(res,
-        "SELECT"
-        "    typeID, MIN(price) AS price, volRemaining, stationID "
-        " FROM mktOrders "
-        " WHERE stationID=%u"
-        " GROUP BY typeID",  stationID))
+        "SELECT orders.typeID, orders.price, orders.volRemaining, orders.stationID "
+        " FROM mktOrders AS orders "
+        " INNER JOIN ("
+        "   SELECT MIN(candidate.orderID) AS orderID "
+        "   FROM mktOrders AS candidate "
+        "   INNER JOIN ("
+        "     SELECT typeID, MIN(price) AS minPrice "
+        "     FROM mktOrders WHERE stationID=%u AND bid=%u GROUP BY typeID"
+        "   ) AS cheapest ON cheapest.typeID=candidate.typeID AND cheapest.minPrice=candidate.price "
+        "   WHERE candidate.stationID=%u AND candidate.bid=%u "
+        "   GROUP BY candidate.typeID"
+        " ) AS best ON best.orderID=orders.orderID", stationID, Market::Type::Sell, stationID, Market::Type::Sell))
         //" LIMIT %u",  stationID, sConfig.market.StationOrderLimit))
     {
         codelog(MARKET__DB_ERROR, "Error in query: %s", res.error.c_str());
@@ -64,11 +71,18 @@ PyRep *MarketDB::GetStationAsks(uint32 stationID) {
 PyRep *MarketDB::GetSystemAsks(uint32 solarSystemID) {
     DBQueryResult res;
     if (!sDatabase.RunQuery(res,
-        "SELECT"
-        "    typeID, MIN(price) AS price, volRemaining, stationID "
-        " FROM mktOrders "
-        " WHERE solarSystemID=%u"
-        " GROUP BY typeID", solarSystemID))
+        "SELECT orders.typeID, orders.price, orders.volRemaining, orders.stationID "
+        " FROM mktOrders AS orders "
+        " INNER JOIN ("
+        "   SELECT MIN(candidate.orderID) AS orderID "
+        "   FROM mktOrders AS candidate "
+        "   INNER JOIN ("
+        "     SELECT typeID, MIN(price) AS minPrice "
+        "     FROM mktOrders WHERE solarSystemID=%u AND bid=%u GROUP BY typeID"
+        "   ) AS cheapest ON cheapest.typeID=candidate.typeID AND cheapest.minPrice=candidate.price "
+        "   WHERE candidate.solarSystemID=%u AND candidate.bid=%u "
+        "   GROUP BY candidate.typeID"
+        " ) AS best ON best.orderID=orders.orderID", solarSystemID, Market::Type::Sell, solarSystemID, Market::Type::Sell))
         //" LIMIT %u", solarSystemID, sConfig.market.SystemOrderLimit))
     {
         codelog(MARKET__DB_ERROR, "Error in query: %s", res.error.c_str());
@@ -85,11 +99,18 @@ PyRep *MarketDB::GetSystemAsks(uint32 solarSystemID) {
 PyRep *MarketDB::GetRegionBest(uint32 regionID) {
     DBQueryResult res;
     if (!sDatabase.RunQuery(res,
-        "SELECT"
-        "    typeID, MIN(price) AS price, volRemaining, stationID "
-        " FROM mktOrders "
-        " WHERE regionID=%u AND bid=%u"
-        " GROUP BY typeID", regionID, Market::Type::Sell))
+        "SELECT orders.typeID, orders.price, orders.volRemaining, orders.stationID "
+        " FROM mktOrders AS orders "
+        " INNER JOIN ("
+        "   SELECT MIN(candidate.orderID) AS orderID "
+        "   FROM mktOrders AS candidate "
+        "   INNER JOIN ("
+        "     SELECT typeID, MIN(price) AS minPrice "
+        "     FROM mktOrders WHERE regionID=%u AND bid=%u GROUP BY typeID"
+        "   ) AS cheapest ON cheapest.typeID=candidate.typeID AND cheapest.minPrice=candidate.price "
+        "   WHERE candidate.regionID=%u AND candidate.bid=%u "
+        "   GROUP BY candidate.typeID"
+        " ) AS best ON best.orderID=orders.orderID", regionID, Market::Type::Sell, regionID, Market::Type::Sell))
         //" LIMIT %u", regionID, Market::Type::Sell, sConfig.market.RegionOrderLimit))
     {
         codelog(MARKET__DB_ERROR, "Error in query: %s", res.error.c_str());
@@ -103,46 +124,38 @@ PyRep *MarketDB::GetRegionBest(uint32 regionID) {
     return DBResultToIndexRowset(res, "typeID");
 }
 
-PyRep *MarketDB::GetOrders( uint32 regionID, uint16 typeID )
+bool MarketDB::ReadOrders(DBcore& database, uint32 regionID, uint32 typeID, DBQueryResult& rows)
 {
-    // returns a tuple (sell, buy) of PyObjectEx with data in PyPackedRows
-
-    PyTuple* tup = new PyTuple(2);
-    DBQueryResult res;
-    //query sell orders
-    if (!sDatabase.RunQuery(res,
+    // Fetch both sides in one statement so the client sees the same snapshot.
+    return database.RunQuery(rows,
         "SELECT"
-        "    price, volRemaining, typeID, orderRange AS `range`, orderID,"
-        "   volEntered, minVolume, bid, issued as issueDate, duration,"
+        "   price, volRemaining, typeID, orderRange AS `range`, orderID,"
+        "   volEntered, minVolume, bid, issued AS issueDate, duration,"
         "   stationID, regionID, solarSystemID, jumps"
-        " FROM mktOrders "
-        " WHERE regionID=%u AND typeID=%u AND bid=%u", regionID, typeID, Market::Type::Sell))
-    {
-        codelog( MARKET__DB_ERROR, "Error in query: %s", res.error.c_str() );
-        return nullptr;
-    }
-    _log(MARKET__DB_TRACE, "GetOrders() - Fetched %u sell orders for type %u", res.GetRowCount(), typeID);
-    tup->SetItem(0, DBResultToCRowset( res ) );
+        " FROM mktOrders"
+        " WHERE regionID=%u AND typeID=%u AND bid IN (%u,%u)",
+        regionID, typeID, Market::Type::Sell, Market::Type::Buy);
+}
 
-    //query buy orders
-    if (!sDatabase.RunQuery(res,
-        "SELECT"
-        "    price, volRemaining, typeID, orderRange AS `range`, orderID,"
-        "   volEntered, minVolume, bid, issued as issueDate, duration,"
-        "   stationID, regionID, solarSystemID, jumps"
-        " FROM mktOrders "
-        " WHERE regionID=%u AND typeID=%u AND bid=%u", regionID, typeID, Market::Type::Buy))
-    {
-        codelog( MARKET__DB_ERROR, "Error in query: %s", res.error.c_str() );
-        PyDecRef( tup );
-        return nullptr;
+PyRep* MarketDB::EncodeOrders(DBQueryResult& rows)
+{
+    auto* sellHeader = new DBRowDescriptor(rows);
+    auto* buyHeader = new DBRowDescriptor(rows);
+    auto* sell = new CRowSet(&sellHeader);
+    auto* buy = new CRowSet(&buyHeader);
+    DBResultRow row;
+    while (rows.GetRow(row)) {
+        constexpr uint32 bidColumn = 7;
+        const bool isBuy = row.ColumnType(bidColumn) == DBTYPE_BOOL
+            ? row.GetBool(bidColumn) : row.GetUInt(bidColumn) == Market::Type::Buy;
+        auto* side = isBuy ? buy : sell;
+        FillPackedRow(row, side->NewRow());
     }
-    _log(MARKET__DB_TRACE, "GetOrders() - Fetched %u buy orders for type %u", res.GetRowCount(), typeID);
-    tup->SetItem(1, DBResultToCRowset( res ) );
 
-    if (is_log_enabled(MARKET__DUMP))
-        tup->Dump(MARKET__DUMP, "    ");
-    return tup;
+    auto* result = new PyTuple(2);
+    result->SetItem(0, sell);
+    result->SetItem(1, buy);
+    return result;
 }
 
 PyRep* MarketDB::GetOrdersForOwner(uint32 ownerID)
@@ -278,7 +291,7 @@ bool MarketDB::GetOrderInfo(uint32 orderID, Market::OrderInfo &oInfo) {
     }
 
     oInfo.quantity   = row.GetUInt(0);
-    oInfo.price      = row.GetFloat(1);
+    oInfo.price      = row.GetDouble(1);
     oInfo.typeID     = row.GetUInt(2);
     oInfo.stationID  = row.GetUInt(3);
     oInfo.regionID   = row.GetUInt(4);
@@ -461,10 +474,13 @@ PyRep *MarketDB::GetMarketGroups() {
         }
 
         PyPackedRow* pyrow = rowset->NewRow();
-        pyrow->SetField((uint32)0, pid); //parentGroupID
+        // pid is also owned by the filter-rowset dictionary as its key.
+        // Give the packed row a distinct value, not the same owned pointer:
+        // clearing both containers otherwise double-releases it.
+        pyrow->SetField((uint32)0, pid->Clone()); // parentGroupID
         pyrow->SetField(1, new PyInt(row.GetUInt(1))); //marketGroupID
-        pyrow->SetField(2, new PyString(row.GetText(2))); //marketGroupName
-        pyrow->SetField(3, new PyString(row.GetText(3))); //description
+        pyrow->SetField(2, new PyString(row.IsNull(2) ? "" : row.GetText(2))); // marketGroupName
+        pyrow->SetField(3, new PyString(row.IsNull(3) ? "" : row.GetText(3))); // description
         pyrow->SetField(4, row.IsNull(4) ? PyStatic.NewNone() : new PyInt(row.GetUInt(4))); //graphicID
         pyrow->SetField(5, new PyBool(row.GetBool(5))); //hasTypes
         pyrow->SetField(6, row.IsNull(6) ? PyStatic.NewNone() : new PyInt(row.GetUInt(6))); // iconID
@@ -556,43 +572,36 @@ void MarketDB::GetManufacturedItems(std::map< uint16, Inv::TypeData >& data)
         data[row.GetInt(0)] = Inv::TypeData();
 }
 
+// Read material prices in one round-trip instead of one query per type.
+// Existing callers use a uint16 key, so exclude larger type IDs to avoid
+// narrowing aliases. Missing source prices preserve the caller's defaults.
+static void LoadMarketBasePrices(std::map< uint16, Market::matlData >& data, double multiplier)
+{
+    if (data.empty())
+        return;
+
+    DBQueryResult res;
+    if (!sDatabase.RunQuery(res, "SELECT typeID, basePrice FROM invTypes WHERE typeID <= 65535")) {
+        codelog(MARKET__DB_ERROR, "Unable to load bulk market base prices: %s", res.error.c_str());
+        return;
+    }
+
+    DBResultRow row;
+    while (res.GetRow(row)) {
+        const auto itr = data.find(static_cast<uint16>(row.GetInt(0)));
+        if (itr != data.end())
+            itr->second.price = row.GetFloat(1) * multiplier;
+    }
+}
+
 void MarketDB::GetMaterialPrices(std::map< uint16, Market::matlData >& data)
 {
-    DBQueryResult res;
-    DBResultRow row;
-    std::map< uint16, Market::matlData >::iterator itr;
-    for (itr = data.begin(); itr != data.end(); ++itr) {
-        sDatabase.RunQuery(res, "SELECT basePrice FROM invTypes WHERE typeID = %u", itr->first);
-        if (res.GetRow(row))
-            itr->second.price = (row.GetFloat(0) * 1.05);
-    }
+    LoadMarketBasePrices(data, 1.05);
 }
 
 void MarketDB::GetMineralPrices(std::map< uint16, Market::matlData >& data)
 {
-    DBQueryResult res;
-    DBResultRow row;
-    std::map< uint16, Market::matlData >::iterator itr;
-    for (itr = data.begin(); itr != data.end(); ++itr) {
-        sDatabase.RunQuery(res, "SELECT basePrice FROM invTypes WHERE typeID = %u", itr->first);
-        if (res.GetRow(row))
-            itr->second.price = (row.GetFloat(0) * 1.15);
-    }
-
-    /*  mineral prices in first column from rens 31/5/2010 @ 17:30  logged by me from IGB
-     * second price column is from Grismar 16/2/07
-     * third price column is from ccp market dump, filtered and averaged for Crucible era from all regions
-     * typeID   Name            2010        2007       2012
-     * 34      Tritanium        2.70        2.37        2.72315
-     * 35      Pyerite          5.80        4.00        4.90957
-     * 36      Mexallon        26.90       21.93       29.7163
-     * 37      Isogen          49.16       64.06       59.1943
-     * 38      Nocxium         99.02       93.76       94.227
-     * 39      Zydrine       1315.03     2347.36     1290.39
-     * 40      Megacyte      2650.00     3989.06     2707.67
-     * 11399   Morphite      5407.68    14291.00     4943.2
-     *
-     */
+    LoadMarketBasePrices(data, 1.15);
 }
 
 void MarketDB::UpdateInvPrice(std::map< uint16, Inv::TypeData >& data)

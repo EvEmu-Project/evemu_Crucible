@@ -5,6 +5,7 @@
  */
 
 #include <string>
+#include <cmath>
 
 #include "EVE_Corp.h"
 #include "EVE_Mail.h"
@@ -297,7 +298,7 @@ PyResult CorpRegistryBound::GetMember(PyCallArgs &call, PyInt* characterID)
     _log(CORP__CALL, "CorpRegistryBound::Handle_GetMember()");
     PyRep* rep = m_db.GetMember(characterID->value());
 
-    if (is_log_enabled(CORP__RSP_DUMP))
+    if (rep != nullptr && is_log_enabled(CORP__RSP_DUMP))
         rep->Dump(CORP__RSP_DUMP, "");
 
     return rep;
@@ -381,28 +382,6 @@ PyResult CorpRegistryBound::GetMembers(PyCallArgs &call)
             [PyInt 3]
     */
 
-
-    PyList* headers = new PyList;
-
-    headers->AddItemString ("characterID");
-    headers->AddItemString ("corporationID");
-    headers->AddItemString ("divisionID");
-    headers->AddItemString ("squadronID");
-    headers->AddItemString ("title");
-    headers->AddItemString ("roles");
-    headers->AddItemString ("grantableRoles");
-    headers->AddItemString ("startDateTime");
-    headers->AddItemString ("baseID");
-    headers->AddItemString ("rolesAtHQ");
-    headers->AddItemString ("grantableRolesAtHQ");
-    headers->AddItemString ("rolesAtBase");
-    headers->AddItemString ("grantableRolesAtBase");
-    headers->AddItemString ("rolesAtOther");
-    headers->AddItemString ("grantableRolesAtOther");
-    headers->AddItemString ("titleMask");
-    headers->AddItemString ("accountKey");
-    headers->AddItemString ("rowDate");
-    headers->AddItemString ("blockRoles");
 
     // TODO: rewrite this to properly use different services, right now any calls to the MembersSparseRowset will be directed here
     PyDict *dict = new PyDict();
@@ -500,8 +479,10 @@ PyResult CorpRegistryBound::GetMembersByIds(PyCallArgs &call, PyList* memberIDs)
     call.Dump(CORP__CALL_DUMP);
 
     PyList* list = new PyList();
-    for (PyList::const_iterator itr = memberIDs->begin(); itr != memberIDs->end(); ++itr)
-        list->AddItem(new PyObject("util.KeyVal", m_db.GetMember(PyRep::IntegerValueU32(*itr))));
+    for (PyRep* memberID : *memberIDs) {
+        if (PyRep* member = m_db.GetMember(PyRep::IntegerValueU32(memberID)))
+            list->AddItem(new PyObject("util.KeyVal", member));
+    }
 
     if (is_log_enabled(CORP__RSP_DUMP))
         list->Dump(CORP__RSP_DUMP, "");
@@ -727,27 +708,71 @@ PyResult CorpRegistryBound::UpdateTitles(PyCallArgs &call, PyObject* titles) {
     return nullptr;
 }
 
-PyResult CorpRegistryBound::UpdateCorporation(PyCallArgs &call, PyRep* description, PyRep* url, PyFloat* tax) {
-    _log(CORP__CALL, "CorpRegistryBound::Handle_UpdateCorporation() size=%lli", call.tuple->size());
+PyResult CorpRegistryBound::UpdateCorporation(PyCallArgs &call, PyRep* description, PyRep* url, PyRep* tax, PyInt* applicationEnabled)
+{
+    _log(CORP__CALL, "CorpRegistryBound::UpdateCorporation() for corp %u", m_corpID);
     call.Dump(CORP__CALL_DUMP);
+
+    // Bound corporation IDs are supplied by the client. Validate both corp
+    // membership and management rights before writing to crpCorporation.
+    if (call.client == nullptr || call.client->GetCorporationID() != m_corpID
+        || !IsPlayerCorp(m_corpID)) {
+        throw CustomError("You cannot edit another corporation's details.");
+    }
+    const uint32 ceoID = m_db.GetCorporationCEO(m_corpID);
+    const bool isCEO = ceoID != 0 && ceoID == call.client->GetCharacterID();
+    const bool isDirector = (call.client->GetCorpRole() & Corp::Role::Director) != 0;
+    if (!isCEO && !isDirector)
+        throw CustomError("Only your corporation's CEO or directors may change its details.");
+
+    // The Crucible client can encode a numeric tax as PyFloat, PyInt or
+    // PyLong. Do not dereference a null PyFloat* or silently coerce None.
+    if (tax == nullptr || !(tax->IsFloat() || tax->IsInt() || tax->IsLong()))
+        throw CustomError("Invalid corporation tax value.");
+    // Fourth RPC argument is applicationEnabled (PyInt), as used by
+    // Call_AddCorporation. The database stores this as isRecruiting.
+    if (applicationEnabled == nullptr || (applicationEnabled->value() != 0 && applicationEnabled->value() != 1))
+        throw CustomError("Corporation applications flag must be 0 or 1.");
+
+    const double taxRate = PyRep::FloatValue(tax);
+    // EVE stores tax as a fraction, e.g. 12.5% = 0.125, not 12.5.
+    if (!std::isfinite(taxRate) || taxRate < 0.0 || taxRate > 1.0)
+        throw CustomError("Corporation tax must be between 0% and 100%.");
+
     Notify_IntRaw notif;
     notif.key = m_corpID;
     notif.data = new PyDict();
 
-    if (!m_db.UpdateCorporation(notif.key, PyRep::StringContent(description), PyRep::StringContent (url), tax->value(), notif.data)) {
-        codelog(SERVICE__ERROR, "%s: Failed to update corporation data for corp %u", call.client->GetName(), notif.key);
-        PyDecRef( notif.data );
+    if (!m_db.UpdateCorporation(notif.key, PyRep::StringContent(description),
+                                PyRep::StringContent(url), taxRate,
+                                static_cast<uint32>(applicationEnabled->value()), notif.data)) {
+        codelog(SERVICE__ERROR, "%s: Failed to update corporation %u",
+                call.client->GetName(), m_corpID);
+        PyDecRef(notif.data);
         return PyStatic.NewNone();
     }
 
-    // Only send notification if it is needed...
     if (notif.data->items.size()) {
-        /** @todo update this to use CorpNotify() */
-        MulticastTarget mct;
-        mct.corporations.insert(notif.key);
-        PyTuple * answer = notif.Encode();
-        sEntityList.Multicast("OnCorporationChanged", "corpid", &answer, mct);
-        call.client->SendNotification("OnCorporationChanged", "clientID", &answer);
+        // GetCorpTaxRate reads Character's in-memory CorpData. A successful
+        // SQL update alone would leave all online members paying the old rate
+        // until their next login.
+        std::vector<Client*> members;
+        sEntityList.GetCorpClients(members, m_corpID);
+        for (Client* member : members) {
+            if (member == nullptr || member->GetChar().get() == nullptr)
+                continue;
+            member->GetChar()->UpdateCorpTaxRate(static_cast<float>(taxRate));
+        }
+
+        // The old code used a corporation MulticastTarget (which logs an
+        // unsupported route), then reused a payload already decref'd by
+        // Multicast, risking an invalid/double notification. CorpNotify
+        // consumes this tuple and sends one valid event to each member.
+        PyTuple* answer = notif.Encode();
+        sEntityList.CorpNotify(m_corpID, Notify::Types::CorpNews,
+                               "OnCorporationChanged", "corpid", answer);
+    } else {
+        PyDecRef(notif.data);
     }
 
     return PyStatic.NewNone();
@@ -1492,26 +1517,35 @@ PyResult CorpRegistryBound::UpdateApplicationOffer(PyCallArgs &call, PyInt* char
     _log(CORP__CALL, "CorpRegistryBound::Handle_UpdateApplicationOffer() size=%lli", call.tuple->size());
     call.Dump(CORP__CALL_DUMP);
 
-    // can we send app to non-player corp?
-    if (!IsPlayerCorp(m_corpID))
-        return nullptr;
+    if (!IsPlayerCorp(m_corpID) || call.client->GetCorporationID() != m_corpID)
+        throw CustomError("You cannot manage applications for another corporation.");
 
-    Corp::ApplicationInfo oldInfo = Corp::ApplicationInfo();
-        oldInfo.valid = true;
-        oldInfo.appText = PyRep::StringContent(applicationText);
-        oldInfo.charID = characterID->value();
-        oldInfo.corpID = m_corpID;  // is this applicants current corpID or applied-to corpID??
+    if (!(call.client->GetCorpRole() & (Corp::Role::Director | Corp::Role::PersonnelManager))
+        && m_db.GetCorporationCEO(m_corpID) != call.client->GetCharacterID())
+        throw CustomError("You do not have permission to manage corporation applications.");
+
+    Corp::ApplicationInfo oldInfo{};
+    oldInfo.charID = characterID->value();
+    oldInfo.corpID = m_corpID;
     if (!m_db.GetCurrentApplicationInfo(oldInfo)) {
         codelog(SERVICE__ERROR, "%s: Failed to query application for char %u corp %u", call.client->GetName(), characterID->value(), m_corpID);
         return nullptr;
     }
 
+    const bool accepting = status->value() == Corp::AppStatus::AcceptedByCorporation;
+    MemberAttributeUpdate change;
+    if (accepting) {
+        if (!m_db.CreateMemberAttributeUpdate(m_corpID, oldInfo.charID, change))
+            return nullptr;
+        if (PyRep::IntegerValueU32(change.corporationIDOld) == m_corpID)
+            return nullptr;
+    } else if (oldInfo.status == status->value()) {
+        return nullptr;
+    }
+
     Corp::ApplicationInfo newInfo = oldInfo;
-        newInfo.valid = true;  // allow saving of this update. we'll null it later.
-        // these are populated as we're still saving new status in db.  subject to change as system progresses
-        newInfo.status = status->value();
-        newInfo.lastCID = call.client->GetCharacterID();
-        //newInfo.appTime = GetFileTimeNow();  // not used here.
+    newInfo.status = status->value();
+    newInfo.lastCID = call.client->GetCharacterID();
     if (!m_db.UpdateApplication(newInfo)) {
         codelog(SERVICE__ERROR, "%s: Failed to update application for char %u corp %u", call.client->GetName(), characterID->value(), m_corpID);
         return nullptr;
@@ -1525,13 +1559,7 @@ PyResult CorpRegistryBound::UpdateApplicationOffer(PyCallArgs &call, PyInt* char
         ocac.corpID = m_corpID;
     FillOCApplicationChange(ocac, oldInfo, newInfo);
 
-    if (status->value() == Corp::AppStatus::AcceptedByCorporation) {
-        MemberAttributeUpdate change;
-        if (!m_db.CreateMemberAttributeUpdate(oldInfo.corpID, characterID->value(), change)) {
-            codelog(SERVICE__ERROR, "%s: Failed to update application for char %u corp %u", call.client->GetName(), characterID->value(), m_corpID);
-            return nullptr;
-        }
-
+    if (accepting) {
         sEntityList.CorpNotify(m_corpID, Notify::Types::CorpAppAccept, "OnCorporationApplicationChanged", "*corpid&corprole", ocac.Encode());
 
         // this should come from the SparseRowset instance, not from here...
@@ -1605,8 +1633,17 @@ PyResult CorpRegistryBound::DeleteApplication(PyCallArgs & call, PyInt* corporat
     _log(CORP__CALL, "CorpRegistryBound::Handle_DeleteApplication() size=%lli", call.tuple->size());
     call.Dump(CORP__CALL_DUMP);
 
+    const uint32 targetCorpID = corporationID->value();
+    if (characterID->value() != call.client->GetCharacterID()) {
+        if (call.client->GetCorporationID() != targetCorpID)
+            return PyStatic.NewFalse();
+        if (!(call.client->GetCorpRole() & (Corp::Role::Director | Corp::Role::PersonnelManager))
+            && m_db.GetCorporationCEO(targetCorpID) != call.client->GetCharacterID())
+            return PyStatic.NewFalse();
+    }
+
     OnCorporationApplicationChanged ocac;
-        ocac.corpID = corporationID->value();
+    ocac.corpID = targetCorpID;
         ocac.charID = characterID->value();
     Corp::ApplicationInfo newInfo = Corp::ApplicationInfo();
         newInfo.valid = false;
@@ -1625,68 +1662,63 @@ PyResult CorpRegistryBound::DeleteApplication(PyCallArgs & call, PyInt* corporat
         return PyStatic.NewFalse();
     }
 
-    sEntityList.CorpNotify(m_corpID, Notify::Types::CorpAppNew, "OnCorporationApplicationChanged", "*corpid&corprole", ocac.Encode());
+    sEntityList.CorpNotify(targetCorpID, Notify::Types::CorpAppNew, "OnCorporationApplicationChanged", "*corpid&corprole", ocac.Encode());
 
     return PyStatic.NewTrue();
 }
 
 void CorpRegistryBound::FillOCApplicationChange(OnCorporationApplicationChanged& OCAC, const Corp::ApplicationInfo& Old, const Corp::ApplicationInfo& New)
 {
-    //  ? (PyRep*)new PyInt(x) : PyStatic.NewNone();
+    // The client constructs added/removed application rows from the change
+    // dictionary. Always populate every column in crpApplications, including
+    // unchanged values; omitted keys cause KeyError in bco_applications.py.
+    // For an insert/delete the missing side is represented by PyNone.
     if (Old.valid) {
         OCAC.applicationIDOld = new PyInt(Old.appID);
-        //OCAC.applicationDateTimeOld = new PyLong(Old.appTime);
-        OCAC.applicationTextOld = new PyString(Old.appText);
-        OCAC.characterIDOld = new PyInt(Old.charID);
         OCAC.corporationIDOld = new PyInt(Old.corpID);
-        //OCAC.deletedOld = new PyInt(Old.deleted);
-        //OCAC.grantableRolesOld = new PyLong(Old.grantRole);
-        if (Old.lastCID) {
-            OCAC.lastCorpUpdaterIDOld = new PyInt(Old.lastCID);
-        } else {
-            OCAC.lastCorpUpdaterIDOld = PyStatic.NewNone();
-        }
-        //OCAC.rolesOld = new PyLong(Old.role);
+        OCAC.characterIDOld = new PyInt(Old.charID);
+        OCAC.applicationTextOld = new PyString(Old.appText);
+        OCAC.rolesOld = new PyLong(Old.role);
+        OCAC.grantableRolesOld = new PyLong(Old.grantRole);
         OCAC.statusOld = new PyInt(Old.status);
+        OCAC.applicationDateTimeOld = new PyLong(Old.appTime);
+        OCAC.deletedOld = new PyInt(Old.deleted);
+        OCAC.lastCorpUpdaterIDOld = Old.lastCID ? static_cast<PyRep*>(new PyInt(Old.lastCID)) : PyStatic.NewNone();
     } else {
         OCAC.applicationIDOld = PyStatic.NewNone();
-        //OCAC.applicationDateTimeOld = PyStatic.NewNone();
-        OCAC.applicationTextOld = PyStatic.NewNone();
-        OCAC.characterIDOld = PyStatic.NewNone();
         OCAC.corporationIDOld = PyStatic.NewNone();
-        //OCAC.deletedOld = PyStatic.NewNone();
-        //OCAC.grantableRolesOld = PyStatic.NewNone();
-        OCAC.lastCorpUpdaterIDOld = PyStatic.NewNone();
-        //OCAC.rolesOld = PyStatic.NewNone();
+        OCAC.characterIDOld = PyStatic.NewNone();
+        OCAC.applicationTextOld = PyStatic.NewNone();
+        OCAC.rolesOld = PyStatic.NewNone();
+        OCAC.grantableRolesOld = PyStatic.NewNone();
         OCAC.statusOld = PyStatic.NewNone();
+        OCAC.applicationDateTimeOld = PyStatic.NewNone();
+        OCAC.deletedOld = PyStatic.NewNone();
+        OCAC.lastCorpUpdaterIDOld = PyStatic.NewNone();
     }
 
     if (New.valid) {
         OCAC.applicationIDNew = new PyInt(New.appID);
-        //OCAC.applicationDateTimeNew = new PyLong(New.appTime);
-        OCAC.applicationTextNew = new PyString(New.appText);
-        OCAC.characterIDNew = new PyInt(New.charID);
         OCAC.corporationIDNew = new PyInt(New.corpID);
-        //OCAC.deletedNew = new PyInt(New.deleted);
-        //OCAC.grantableRolesNew = new PyLong(New.grantRole);
-        if (New.lastCID) {
-            OCAC.lastCorpUpdaterIDNew = new PyInt(New.lastCID);
-        } else {
-            OCAC.lastCorpUpdaterIDNew = PyStatic.NewNone();
-        }
-        //OCAC.rolesNew = new PyLong(New.role);
+        OCAC.characterIDNew = new PyInt(New.charID);
+        OCAC.applicationTextNew = new PyString(New.appText);
+        OCAC.rolesNew = new PyLong(New.role);
+        OCAC.grantableRolesNew = new PyLong(New.grantRole);
         OCAC.statusNew = new PyInt(New.status);
+        OCAC.applicationDateTimeNew = new PyLong(New.appTime);
+        OCAC.deletedNew = new PyInt(New.deleted);
+        OCAC.lastCorpUpdaterIDNew = New.lastCID ? static_cast<PyRep*>(new PyInt(New.lastCID)) : PyStatic.NewNone();
     } else {
         OCAC.applicationIDNew = PyStatic.NewNone();
-        //OCAC.applicationDateTimeNew = PyStatic.NewNone();
-        OCAC.applicationTextNew = PyStatic.NewNone();
-        OCAC.characterIDNew = PyStatic.NewNone();
         OCAC.corporationIDNew = PyStatic.NewNone();
-        //OCAC.deletedNew = PyStatic.NewNone();
-        //OCAC.grantableRolesNew = PyStatic.NewNone();
-        OCAC.lastCorpUpdaterIDNew = PyStatic.NewNone();
-        //OCAC.rolesNew = PyStatic.NewNone();
+        OCAC.characterIDNew = PyStatic.NewNone();
+        OCAC.applicationTextNew = PyStatic.NewNone();
+        OCAC.rolesNew = PyStatic.NewNone();
+        OCAC.grantableRolesNew = PyStatic.NewNone();
         OCAC.statusNew = PyStatic.NewNone();
+        OCAC.applicationDateTimeNew = PyStatic.NewNone();
+        OCAC.deletedNew = PyStatic.NewNone();
+        OCAC.lastCorpUpdaterIDNew = PyStatic.NewNone();
     }
 }
 

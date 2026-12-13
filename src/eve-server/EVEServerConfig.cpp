@@ -105,11 +105,11 @@ EVEServerConfig::EVEServerConfig()
     rates.WebUpdate = 15 /*m*/;
     rates.TaxAmount = 5000;
     rates.TaxedAmount = 75000;
-    rates.PlayerCritChance = 0.02;
-    rates.NpcCritChance = 0.15;
-    rates.SentryCritChance = 0.02;
-    rates.DroneCritChance = 0.03;
-    rates.ConcordCritChance = 0.05;
+    rates.PlayerCritChance = 0.01;
+    rates.NpcCritChance = 0.01;
+    rates.SentryCritChance = 0.01;
+    rates.DroneCritChance = 0.01;
+    rates.ConcordCritChance = 0.01;
 
     //market
     market.FindBuyOrder = 10;
@@ -120,6 +120,7 @@ EVEServerConfig::EVEServerConfig()
     market.OldPriceLimit = 10;
     market.NewPriceLimit = 10;
     market.HistoryUpdateTime = 6/*h*/;
+    market.OrderReadWorkers = -1;
     market.UseOrderRange = true;//N
     market.DeleteOldTransactions = false;
     market.salesTax = 1.0f;
@@ -484,6 +485,7 @@ bool EVEServerConfig::ProcessMarket(const TiXmlElement* ele)
     AddValueParser( "UseOrderRange",                market.UseOrderRange);
     AddValueParser( "DeleteOldTransactions",        market.DeleteOldTransactions);
     AddValueParser( "HistoryUpdateTime",            market.HistoryUpdateTime);
+    AddValueParser( "OrderReadWorkers",              market.OrderReadWorkers);
     AddValueParser( "SalesTax",                     market.salesTax);
 
     const bool result = ParseElementChildren( ele );

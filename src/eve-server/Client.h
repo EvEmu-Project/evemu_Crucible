@@ -29,6 +29,10 @@
 #define EVE_CLIENT_H
 
 
+#include <chrono>
+#include <functional>
+#include <vector>
+
 #include "ClientSession.h"
 
 #include "character/Character.h"
@@ -224,6 +228,8 @@ public:
 
     //destiny stuff...
     void SetDockStationID(uint32 stationID)             { m_dockStationID = stationID; };
+    void SetPendingDock(bool pending=true)               { m_pendingDock = pending; }
+    void ClearPendingSpaceActions()                      { m_pendingDock = false; m_pendingGateFrom = 0; m_pendingGateTo = 0; }
     void SetDockPoint(GPoint &pt)                       { m_dockPoint = pt; }
     uint32 GetDockStationID()                           { return m_dockStationID; };
     GPoint GetDockPoint()                               { return m_dockPoint; }
@@ -248,7 +254,7 @@ public:
     bool IsLoginWarping();
     uint32 GetSessionChangeTime()                       { return m_sessionTimer.GetRemainingTime() / 1000; }
 
-    void SetInvul(bool invul=false)                     { m_invul = invul; }
+    void SetInvul(bool invul=false);
     void SetUndock(bool undock=false)                   { m_undock = undock; }
     void SetBeyonce(bool beyonce=false)                 { m_beyonce = beyonce; }
     void SetUncloak(bool uncloak=false)                 { m_uncloak = uncloak; }
@@ -258,7 +264,7 @@ public:
     void SetSessionTimer()                              { m_sessionChangeActive = true; m_sessionTimer.Start(Player::Timer::Session); }
     void SetSessionChange(bool set=false)               { m_sessionChangeActive = set; }
     void SetBallPark();
-    void StargateJump(uint32 fromGate, uint32 toGate);
+    bool StargateJump(uint32 fromGate, uint32 toGate);
     void CynoJump(InventoryItemRef beacon);
     void WormholeJump(InventoryItemRef wormhole);
 
@@ -306,6 +312,8 @@ public:
     void RemoveMissionItem(uint16 typeID, uint32 qty);
     bool ContainsTypeQty(uint16 typeID, uint32 qty) const;
     bool IsMissionComplete(MissionOffer& data);
+    bool StartEncounterMission(MissionOffer& offer);
+    void RemoveEncounterMissionSite(const MissionOffer& offer);
 
     //  scan
     Scan* scan()                                        { return m_scan; }
@@ -357,6 +365,8 @@ protected:
     void ExecuteJump();
     void ExecuteDriveJump();
     void ExecuteWormholeJump();
+    void ProcessPendingSpaceActions();
+    bool BeginStargateJump(uint32 fromGate, uint32 toGate);
     void DestroyShipSE();
 
     //void _AwardBounty(SystemEntity *who);
@@ -375,6 +385,7 @@ protected:
     bool m_autoPilot;       // set true for using autopilot.
     bool m_scanProbe;       // scanning with probes
     bool m_bubbleWait;
+    bool m_pendingDock;
     bool m_setStateSent;
     bool m_sessionChangeActive; // used to delay actions requiring destiny updates
 
@@ -387,6 +398,8 @@ protected:
     uint32 m_locationID;
     uint32 m_moveSystemID;  // holder for jumping to 'systemID'.    timer based.
     uint32 m_dockStationID; // holder for docking to 'stationID'.  timer based.
+    uint32 m_pendingGateFrom;
+    uint32 m_pendingGateTo;
 
     Timer m_stateTimer;      // state timer to consolidate timers
     Timer m_pingTimer;
@@ -476,6 +489,16 @@ private:
     PyList* m_destinyEventQueue;    //we own these. These are events as used in OnMultiEvent
     PyList* m_destinyUpdateQueue;    //we own these. They are the `update` which go into DoDestinyAction
     void _SendQueuedUpdates();
+    void ProcessDeferredCalls();
+
+    static constexpr size_t MaxDeferredCalls = 8;
+    struct DeferredCall {
+        PyAddress source;
+        int64 callID;
+        std::chrono::steady_clock::time_point deadline;
+        std::function<bool(PyResult&)> poll;
+    };
+    std::vector<DeferredCall> m_deferredCalls;
 
     uint32 m_nextNotifySequence;
 

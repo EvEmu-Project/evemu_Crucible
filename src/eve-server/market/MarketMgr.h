@@ -13,6 +13,8 @@
 #define _EVE_SERVER_MARKET_MANAGER_H__
 
 
+#include <memory>
+
 #include "../eve-server.h"
 
 #include "EntityList.h"
@@ -20,6 +22,8 @@
 #include "cache/ObjCacheService.h"
 
 class Client;
+class MarketOrderConnection;
+template <typename Connection> class MarketOrderReader;
 
 class MarketMgr
 : public Singleton< MarketMgr >
@@ -51,11 +55,24 @@ public:
     //forces a refresh of market data.
     void SendOnOwnOrderChanged(Client* pClient, uint32 orderID, uint8 action, bool isCorp = false, PyRep* order = nullptr);
 
+    PyResult GetOrders(PyCallArgs& call, uint32 typeID);
     void InvalidateOrdersCache(uint32 regionID, uint32 typeID);
 
     bool NeedsUpdate()                                  { return m_timeStamp > GetFileTimeNow()?false:true; }
 
-    PyRep* GetMarketGroups()                            { PyIncRef(m_marketGroups); return m_marketGroups; }
+    PyRep* GetMarketGroups()
+    {
+        // Missing market-group data is a recoverable DB initialization error;
+        // never dereference null and crash a market-opening RPC.
+        // If the initial DB load failed, try again on the next request
+        // instead of keeping the market group cache empty for this uptime.
+        if (m_marketGroups == nullptr)
+            m_marketGroups = MarketDB::GetMarketGroups();
+        if (m_marketGroups == nullptr)
+            return PyStatic.NewNone();
+        PyIncRef(m_marketGroups);
+        return m_marketGroups;
+    }
     // cached
     PyRep* GetNewPriceHistory(uint32 regionID, uint32 typeID);
     // cached
@@ -72,6 +89,7 @@ protected:
     void Populate();
 
 private:
+    std::unique_ptr<MarketOrderReader<MarketOrderConnection>> m_orderReader;
     MarketDB m_db;
     ObjCacheService* m_cache;
 

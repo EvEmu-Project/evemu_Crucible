@@ -38,8 +38,11 @@ PyRep *ConfigDB::GetMultiOwnersEx(const std::vector<int32> &entityIDs) {
     npc.clear();
     station.clear();
 
+    bool traderJoe = false;
     for (auto cur : entityIDs) {
-        if (IsCorp(cur)) {
+        if (IsTraderJoe(cur)) {
+            traderJoe = true;
+        } else if (IsCorp(cur)) {
             corp.push_back(cur);
         } else if (IsAlliance(cur)) {
             ally.push_back(cur);
@@ -53,8 +56,6 @@ PyRep *ConfigDB::GetMultiOwnersEx(const std::vector<int32> &entityIDs) {
             owner.push_back(cur);
         }
 
-        // add check here for trader joe.
-        //  will have to hardcode data, then run thru db query cause i dont know how to build packet for this return
     }
 
     /**
@@ -63,6 +64,17 @@ PyRep *ConfigDB::GetMultiOwnersEx(const std::vector<int32> &entityIDs) {
      * from bits of different queries.
      */
     PyList *results = new PyList();
+    if (traderJoe) {
+        // Wallet entries and market transactions reference this virtual owner.
+        auto* row = new PyList(5);
+        row->SetItem(0, new PyInt(npcTraderJoe));
+        row->SetItemString(1, "Trader Joe");
+        row->SetItem(2, new PyInt(0)); // virtual owner, like the System owner
+        row->SetItem(3, PyStatic.NewNone());
+        row->SetItem(4, PyStatic.NewNone());
+        results->AddItem(row);
+    }
+
     DBQueryResult res;
     std::string ids = "";
 
@@ -148,7 +160,9 @@ PyRep *ConfigDB::GetMultiOwnersEx(const std::vector<int32> &entityIDs) {
             "SELECT "
             "  corporationID AS ownerID,"
             "  corporationName AS ownerName,"
-            "  2 AS typeID"                    // corp typeID
+            "  2 AS typeID,"
+            "  false AS gender,"
+            "  NULL AS ownerNameID"
             " FROM crpCorporation"
             " WHERE corporationID IN (SELECT corporationID FROM staStations WHERE stationID IN (%s))", ids.c_str()))
         {
@@ -177,19 +191,24 @@ PyRep *ConfigDB::GetMultiOwnersEx(const std::vector<int32> &entityIDs) {
         }
     }
 
-    if (!results->empty()) {
-        uint32 cc = res.ColumnCount();
-        PyTuple *response = new PyTuple(2);
-        PyList *cols = new PyList(cc);
-        for(uint32 r(0); r < cc; ++r)
-            cols->SetItemString(r, res.ColumnName(r));
-        response->items[0] = cols;
-        response->items[1] = results;
-
-        return response;
-    } else {
+    if (results->empty()) {
+        PyDecRef(results);
         return new PyTuple(0);
     }
+
+    // The response schema is independent of the last SQL query or a cache
+    // request containing only a virtual owner.
+    auto* cols = new PyList(5);
+    cols->SetItemString(0, "ownerID");
+    cols->SetItemString(1, "ownerName");
+    cols->SetItemString(2, "typeID");
+    cols->SetItemString(3, "gender");
+    cols->SetItemString(4, "ownerNameID");
+
+    auto* response = new PyTuple(2);
+    response->SetItem(0, cols);
+    response->SetItem(1, results);
+    return response;
 }
 
 PyRep *ConfigDB::GetMultiAllianceShortNamesEx(const std::vector<int32> &entityIDs) {
@@ -204,75 +223,48 @@ PyRep *ConfigDB::GetMultiAllianceShortNamesEx(const std::vector<int32> &entityID
     return DBResultToTupleSet(res);
 }
 
-PyRep *ConfigDB::GetMultiLocationsEx(const std::vector<int32> &entityIDs) {
-    // this is locations only....region, const, system, station, ship
-    // wtf are asteroids seen in this call???
+PyRep *ConfigDB::GetMultiLocationsEx(const std::vector<int32>& entityIDs)
+{
     std::vector<int32> staticItems, dynamicItems, asteroidItems;
-    staticItems.clear();
-    dynamicItems.clear();
-    asteroidItems.clear();
-
-    for (auto cur : entityIDs) {
-        if (IsStaticItem(cur)) {
-            staticItems.push_back(cur);
-        } else if (IsAsteroidID(cur)) {
-            asteroidItems.push_back(cur);
-        } else {
-            dynamicItems.push_back(cur);
-        }
+    for (int32 id : entityIDs) {
+        if (IsStaticItem(id))
+            staticItems.push_back(id);
+        else if (IsAsteroidID(id))
+            asteroidItems.push_back(id);
+        else
+            dynamicItems.push_back(id);
     }
+
+    std::string query;
+    auto append = [&query](const std::vector<int32>& items, const char* select) {
+        if (items.empty())
+            return;
+        std::string ids;
+        ListToINString(items, ids);
+        if (!query.empty())
+            query += " UNION ALL ";
+        query += select;
+        query += " IN (" + ids + ")";
+    };
+
+    // The client primes a single cache from mixed batches, so all name
+    // sources must contribute to the same six-column result.
+    append(staticItems,
+        "SELECT itemID AS locationID, itemName AS locationName,"
+        " x, y, z, itemNameID AS locationNameID FROM mapDenormalize WHERE itemID");
+    append(dynamicItems,
+        "SELECT itemID AS locationID, itemName AS locationName,"
+        " x, y, z, NULL AS locationNameID FROM entity WHERE itemID");
+    append(asteroidItems,
+        "SELECT a.itemID AS locationID,"
+        " CASE WHEN a.itemName IS NULL OR a.itemName = '' OR LOCATE('{asteroidType}', a.itemName) > 0"
+        " THEN COALESCE(NULLIF(t.typeName, ''), 'Asteroid') ELSE a.itemName END AS locationName,"
+        " a.x, a.y, a.z, NULL AS locationNameID FROM sysAsteroids AS a"
+        " LEFT JOIN invTypes AS t ON t.typeID = a.typeID WHERE a.itemID");
 
     DBQueryResult res;
-    std::string ids = "";
-
-    if (staticItems.size()) {
-        ListToINString(staticItems, ids);
-        if (!sDatabase.RunQuery(res,
-            "SELECT "
-            " itemID AS locationID,"
-            " itemName AS locationName,"
-            " x, y, z,"
-            " itemNameID AS locationNameID"   //locationName = localization.GetByMessageID(self.locationNameID)
-            " FROM mapDenormalize"
-            " WHERE itemID in (%s)", ids.c_str()))
-        {
-            codelog(DATABASE__ERROR, "Error in GetMultiLocationsEx query: %s", res.error.c_str());
-        }
-        ids = "";
-    }
-
-    if (dynamicItems.size()) {
-        ListToINString(dynamicItems, ids);
-        if (!sDatabase.RunQuery(res,
-            "SELECT "
-            " itemID AS locationID,"
-            " itemName AS locationName,"
-            " x, y, z,"
-            " NULL AS locationNameID"
-            " FROM entity"
-            " WHERE itemID in (%s)", ids.c_str()))
-        {
-            codelog(DATABASE__ERROR, "Error in GetMultiLocationsEx query: %s", res.error.c_str());
-        }
-        ids = "";
-    }
-
-    if (asteroidItems.size()) {
-        ListToINString(asteroidItems, ids);
-        sLog.Warning("GetMultiLocationsEx", "Asteroid Items (%s) requested.", ids.c_str());
-        if (!sDatabase.RunQuery(res,
-            "SELECT "
-            " itemID AS locationID,"
-            " itemName AS locationName,"
-            " x, y, z,"
-            " NULL AS locationNameID"
-            " FROM sysAsteroids"
-            " WHERE itemID in (%s)", ids.c_str()))
-        {
-            codelog(DATABASE__ERROR, "Error in GetMultiLocationsEx query: %s", res.error.c_str());
-        }
-    }
-
+    if (!query.empty() && !sDatabase.RunQuery(res, "%s", query.c_str()))
+        codelog(DATABASE__ERROR, "Error in GetMultiLocationsEx query: %s", res.error.c_str());
     return DBResultToTupleSet(res);
 }
 

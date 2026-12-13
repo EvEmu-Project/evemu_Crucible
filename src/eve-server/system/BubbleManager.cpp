@@ -46,6 +46,7 @@ m_emptyTimer(0),
 m_bubbleID(0)
 {
     m_bubbles.clear();
+    m_retiredBubbles.clear();
     m_wanderers.clear();
     m_bubbleIDMap.clear();
     m_sysBubbleMap.clear();
@@ -66,6 +67,17 @@ int BubbleManager::Initialize() {
 void BubbleManager::clear() {
     for (auto cur : m_bubbles)
         SafeDelete(cur);
+    for (auto cur : m_retiredBubbles)
+        SafeDelete(cur);
+
+    // Release all non-owning indices as well. A repeated cleanup must not
+    // encounter dangling pointers left by an earlier clear().
+    m_bubbles.clear();
+    m_retiredBubbles.clear();
+    m_wanderers.clear();
+    m_bubbleIDMap.clear();
+    m_sysBubbleMap.clear();
+    m_spawnIDs.clear();
 
     sLog.Warning("        BubbleMgr", "Bubble Manager has been closed." );
 }
@@ -121,6 +133,10 @@ void BubbleManager::Process() {
 }
 
 void BubbleManager::CheckBubble(SystemEntity *pSE) {
+    // An active warp joins its destination grid from the warp state machine.
+    if (pSE->DestinyMgr() != nullptr && pSE->DestinyMgr()->IsWarping())
+        return;
+
     SystemBubble *pBubble = pSE->SysBubble();
     if (pBubble != nullptr) {
         if (pBubble->InBubble(pSE->GetPosition())) {
@@ -146,7 +162,11 @@ void BubbleManager::RemoveEmpty()
     while (itr != m_bubbles.end()) {
         if ((*itr)->IsEmpty()) {
             _log(DESTINY__BUBBLE_DEBUG, "BubbleManager::RemoveEmpty() - Bubble %u is empty and is being deleted from the system.", (*itr)->GetID() );
-            RemoveBubble((*itr)->GetSystem()->GetID(), (*itr));
+            SystemBubble* retired = *itr;
+            RemoveBubble(retired->GetSystemID(), retired);
+            // Other managers may still hold non-owning pointers. Keep these
+            // valid until the system unloads, then reclaim the allocations.
+            m_retiredBubbles.push_back(retired);
             itr = m_bubbles.erase(itr);
         } else {
             ++itr;
@@ -196,40 +216,20 @@ void BubbleManager::NewBubbleCenter(GVector shipVelocity, GPoint &newCenter) {
 }
 
 void BubbleManager::Remove(SystemEntity *ent) {
-    // suns, planets and moons arent in bubbles
-    // if (ent->IsStaticEntity())
-    //    return;
-    if (ent->SysBubble() != nullptr) {
-        _log(
-            DESTINY__BUBBLE_DEBUG,
-            "BubbleManager::Remove(): Entity %s(%u) being removed from Bubble %u",
-            ent->GetName(),
-            ent->GetID(),
-            ent->SysBubble()->GetID()
-        );
+    if (ent == nullptr)
+        return;
+    SystemBubble* owningBubble = ent->SysBubble();
+    if (owningBubble == nullptr)
+        return;
 
-        // iterate through all other bubbles and determine if the entity is
-        // in them.
-        std::list<SystemBubble *>::iterator itr = m_bubbles.begin();
-        while (itr != m_bubbles.end()) {
-            if (*itr == nullptr) {
-                continue;
-            }
-
-            _log(
-                DESTINY__BUBBLE_DEBUG,
-                "BubbleManager::Remove(): Entity %s(%u) being untracked from Bubble %u",
-                ent->GetName(),
-                ent->GetID(),
-                ent->SysBubble()->GetID()
-            );
-
-            (*itr)->Untrack(ent);
-            ++itr;
-        }
-
-        ent->SysBubble()->Remove(ent);
-    }
+    // Entities belong to ONE bubble. The previous implementation attempted to
+    // untrack each entity from every bubble in the system, repeatedly sending
+    // remove-ball updates to unrelated pilots. It also looped forever when
+    // the bubble list contained a null entry (continue without ++itr).
+    _log(DESTINY__BUBBLE_DEBUG,
+         "BubbleManager::Remove(): Removing entity %s(%u) from its bubble %u",
+         ent->GetName(), ent->GetID(), owningBubble->GetID());
+    owningBubble->Remove(ent);
 }
 
 /** UPDATE  large items, (sun, planet, moons) are no longer in bubbles.
@@ -301,10 +301,49 @@ SystemBubble* BubbleManager::FindBubbleByID(uint16 bubbleID)
 
 void BubbleManager::ClearSystemBubbles(uint32 systemID)
 {
-    auto range = m_sysBubbleMap.equal_range(systemID);
-    for (auto itr = range.first; itr != range.second; ++itr){
-        m_bubbles.remove(itr->second);
-        m_bubbleIDMap.erase(itr->second->GetID());
+    // Called after SystemManager::UnloadSystem() has destroyed the system's
+    // entities. Reclaim each owned bubble rather than only removing its pointer
+    // from indices (which leaked one allocation per retired bubble).
+    //
+    // One pass over the owning list avoids list::remove() for every bubble,
+    // which was quadratic when many bubbles shared one system.
+    auto itr = m_bubbles.begin();
+    while (itr != m_bubbles.end()) {
+        SystemBubble* bubble = *itr;
+        if (bubble == nullptr) {
+            itr = m_bubbles.erase(itr);
+            continue;
+        }
+        if (bubble->GetSystemID() != systemID) {
+            ++itr;
+            continue;
+        }
+
+        m_bubbleIDMap.erase(bubble->GetID());
+        m_spawnIDs.erase(bubble->GetID());
+        itr = m_bubbles.erase(itr);
+        // SystemManager already deleted the marker entities. Do not repeat
+        // their deletion in SystemBubble::~SystemBubble().
+        bubble->ForgetMarkersAfterSystemUnload();
+        SafeDelete(bubble);
+    }
+
+    // Periodically retired bubbles no longer appear in the active indexes.
+    // Reclaim them only after the owning system has unloaded.
+    auto retiredItr = m_retiredBubbles.begin();
+    while (retiredItr != m_retiredBubbles.end()) {
+        SystemBubble* bubble = *retiredItr;
+        if (bubble == nullptr) {
+            retiredItr = m_retiredBubbles.erase(retiredItr);
+            continue;
+        }
+        if (bubble->GetSystemID() != systemID) {
+            ++retiredItr;
+            continue;
+        }
+        retiredItr = m_retiredBubbles.erase(retiredItr);
+        bubble->ForgetMarkersAfterSystemUnload();
+        SafeDelete(bubble);
     }
 
     m_sysBubbleMap.erase(systemID);
@@ -312,15 +351,23 @@ void BubbleManager::ClearSystemBubbles(uint32 systemID)
 
 void BubbleManager::RemoveBubble(uint32 systemID, SystemBubble* pSB)
 {
+    if (pSB == nullptr)
+        return;
+
+    // Remove both lookup indexes; the old early return left retired
+    // bubble IDs reachable after the periodic empty-bubble sweep.
+    const auto idItr = m_bubbleIDMap.find(pSB->GetID());
+    if (idItr != m_bubbleIDMap.end() && idItr->second == pSB)
+        m_bubbleIDMap.erase(idItr);
+
     auto range = m_sysBubbleMap.equal_range(systemID);
-    for (auto itr = range.first; itr != range.second; ++itr)
+    for (auto itr = range.first; itr != range.second; ++itr) {
         if (itr->second == pSB) {
             m_sysBubbleMap.erase(itr);
-            return;
+            break;
         }
-    std::map<uint32, SystemBubble*>::iterator itr = m_bubbleIDMap.find(pSB->GetID());
-    if (itr != m_bubbleIDMap.end())
-        m_bubbleIDMap.erase(itr);
+    }
+    m_spawnIDs.erase(pSB->GetID());
 }
 
 /* for beltmgr */

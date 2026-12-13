@@ -19,6 +19,7 @@
 #include "cache/ObjCacheService.h"
 #include "inventory/InventoryItem.h"
 #include "market/MarketMgr.h"
+#include "market/MarketOrderReader.h"
 #include "station/StationDataMgr.h"
 
 /*
@@ -30,6 +31,44 @@
  * MARKET__DB_ERROR
  * MARKET__DB_TRACE
  */
+
+namespace {
+std::string OrderCacheName(const OrderKey& key)
+{
+    return "GetOrders_" + std::to_string(key.first) + "_" + std::to_string(key.second);
+}
+}
+
+class MarketOrderConnection
+{
+public:
+    using Rows = DBQueryResult;
+    using Settings = decltype(sConfig.database);
+
+    explicit MarketOrderConnection(const Settings& settings) : m_settings(settings) {}
+    ~MarketOrderConnection() { m_database.Close(); }
+
+    std::unique_ptr<Rows> Fetch(const OrderKey& key)
+    {
+        if (!m_initialized) {
+            m_database.Initialize(m_settings.host, m_settings.username, m_settings.password,
+                m_settings.db, m_settings.compress, m_settings.ssl, m_settings.port,
+                m_settings.useSocket, false, false);
+            m_initialized = true;
+        }
+        auto rows = std::make_unique<Rows>();
+        if (!MarketDB::ReadOrders(m_database, key.first, key.second, *rows)) {
+            _log(MARKET__DB_ERROR, "Async market order query failed: %s", rows->error.c_str());
+            return nullptr;
+        }
+        return rows;
+    }
+
+private:
+    const Settings& m_settings;
+    DBcore m_database;
+    bool m_initialized = false;
+};
 
 MarketMgr::MarketMgr()
 : m_marketGroups(nullptr)
@@ -44,8 +83,12 @@ MarketMgr::~MarketMgr()
 
 void MarketMgr::Close()
 {
+    m_orderReader.reset();
     /** @todo put a save method here which will save anything changed before shutdown */
-    PyDecRef(m_marketGroups);
+    // Startup may have failed to load groups. Avoid a null dereference at
+    // shutdown; also prevent a second Close() from releasing stale memory.
+    PySafeDecRef(m_marketGroups);
+    m_marketGroups = nullptr;
     sLog.Warning("        MarketMgr", "Market Manager has been closed." );
 }
 
@@ -53,6 +96,19 @@ int MarketMgr::Initialize(EVEServiceManager& svc)
 {
     m_cache = svc.Lookup <ObjCacheService>("objectCaching");
     m_timeStamp = MarketDB::GetUpdateTime();
+
+    const int requested = sConfig.market.OrderReadWorkers;
+    const unsigned available = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned workers = requested < 0 ? std::min(available, 16u)
+        : static_cast<unsigned>(std::min(requested, 128));
+    if (workers > 0) {
+        try {
+            m_orderReader = std::make_unique<MarketOrderReader<MarketOrderConnection>>(workers, sConfig.database);
+            sLog.Blue("MarketMgr", "Market order workers: %u", workers);
+        } catch (const std::system_error& error) {
+            sLog.Error("MarketMgr", "Could not start market order workers: %s", error.what());
+        }
+    }
 
     Populate();
     sLog.Blue("        MarketMgr", "Market Manager Initialized.");
@@ -63,6 +119,8 @@ void MarketMgr::Populate()
 {
     double start = GetTimeMSeconds();
     m_marketGroups = MarketDB::GetMarketGroups();
+    if (m_marketGroups == nullptr)
+        sLog.Error("MarketMgr", "Unable to load market groups; next market request will retry.");
 
     Process();
 
@@ -160,7 +218,7 @@ PyRep *MarketMgr::GetNewPriceHistory(uint32 regionID, uint32 typeID) {
             "SELECT historyDate, lowPrice, highPrice, avgPrice, volume, orders"
             " FROM mktHistory "
             " WHERE regionID=%u AND typeID=%u"
-            " AND historyDate > %lli  LIMIT %u",
+            " AND historyDate > %lli ORDER BY historyDate LIMIT %u",
             regionID, typeID, (m_timeStamp - EvE::Time::Day), sConfig.market.NewPriceLimit))
         {
             _log(DATABASE__ERROR, "Error in query: %s", res.error.c_str());
@@ -170,8 +228,10 @@ PyRep *MarketMgr::GetNewPriceHistory(uint32 regionID, uint32 typeID) {
 
         result = DBResultToCRowset(res);
         if (result == nullptr) {
-            _log(MARKET__DB_ERROR, "Failed to load cache, generating empty contents.");
-            result = PyStatic.NewNone();
+            // Do not cache a temporary DB failure as an empty market history.
+            // The next client refresh should be able to retry the query.
+            _log(MARKET__DB_ERROR, "Price history query failed; leaving cache invalid for retry.");
+            return PyStatic.NewNone();
         }
         this->m_cache->GiveCache(method_id, &result);
     }
@@ -201,7 +261,7 @@ PyRep *MarketMgr::GetOldPriceHistory(uint32 regionID, uint32 typeID) {
         if (!sDatabase.RunQuery(res,
             "SELECT historyDate, lowPrice, highPrice, avgPrice, volume, orders"
             " FROM mktHistory WHERE regionID=%u AND typeID=%u"
-            " AND historyDate > %lli AND historyDate < %lli LIMIT %u",
+            " AND historyDate > %lli AND historyDate < %lli ORDER BY historyDate LIMIT %u",
             regionID, typeID, (m_timeStamp - (EvE::Time::Day *3)), (m_timeStamp - EvE::Time::Day), sConfig.market.OldPriceLimit))
         {
             _log(DATABASE__ERROR, "Error in query: %s", res.error.c_str());
@@ -211,8 +271,10 @@ PyRep *MarketMgr::GetOldPriceHistory(uint32 regionID, uint32 typeID) {
 
         result = DBResultToCRowset(res);
         if (result == nullptr) {
-            _log(MARKET__DB_ERROR, "Failed to load cache, generating empty contents.");
-            result = PyStatic.NewNone();
+            // Do not cache a temporary DB failure as an empty market history.
+            // The next client refresh should be able to retry the query.
+            _log(MARKET__DB_ERROR, "Price history query failed; leaving cache invalid for retry.");
+            return PyStatic.NewNone();
         }
         this->m_cache->GiveCache(method_id, &result);
     }
@@ -259,13 +321,68 @@ void MarketMgr::SendOnOwnOrderChanged(Client* pClient, uint32 orderID, uint8 act
 }
 
 
-void MarketMgr::InvalidateOrdersCache(uint32 regionID, uint32 typeID) {
-    std::string method_name ("GetOrders_");
-    method_name += std::to_string(regionID);
-    method_name += "_";
-    method_name += std::to_string(typeID);
-    ObjectCachedMethodID method_id("marketProxy", method_name.c_str());
-    this->m_cache->InvalidateCache(method_id);
+PyResult MarketMgr::GetOrders(PyCallArgs& call, uint32 typeID)
+{
+    const OrderKey key{call.client->GetRegionID(), typeID};
+    auto method = OrderCacheName(key);
+    ObjectCachedMethodID cacheID("marketProxy", method.c_str());
+    if (m_cache->IsCacheLoaded(cacheID))
+        return m_cache->MakeObjectCachedMethodCallResult(cacheID);
+
+    if (!m_orderReader) {
+        DBQueryResult rows;
+        if (!MarketDB::ReadOrders(sDatabase, key.first, key.second, rows))
+            return nullptr;
+        PyRep* result = MarketDB::EncodeOrders(rows);
+        m_cache->GiveCache(cacheID, &result);
+        return m_cache->MakeObjectCachedMethodCallResult(cacheID);
+    }
+
+    if (!call.allowDeferredReply)
+        return nullptr;
+    auto read = m_orderReader->Submit(key);
+    if (!read)
+        return nullptr;
+
+    call.deferredReply = [this, key, read, client = call.client](PyResult& result) mutable {
+        if (!m_orderReader || client->GetRegionID() != key.first)
+            return true;
+
+        auto name = OrderCacheName(key);
+        ObjectCachedMethodID cacheID("marketProxy", name.c_str());
+        if (!m_cache->IsCacheLoaded(cacheID)) {
+            // A settlement can occur while the SELECT is in flight. Discard
+            // that snapshot and join a fresh read before publishing the cache.
+            if (read->invalidated || OrderClock::now() >= read->expires) {
+                read = m_orderReader->Submit(key);
+                if (!read)
+                    return true;
+            }
+            if (!read->rows.valid())
+                return true; // another waiter consumed a failed query
+            if (read->rows.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return false;
+
+            auto rows = read->rows.get();
+            if (!rows)
+                return true;
+            PyRep* orders = MarketDB::EncodeOrders(*rows);
+            m_cache->GiveCache(cacheID, &orders);
+        }
+        result = m_cache->MakeObjectCachedMethodCallResult(cacheID);
+        return true;
+    };
+    return nullptr;
+}
+
+void MarketMgr::InvalidateOrdersCache(uint32 regionID, uint32 typeID)
+{
+    const OrderKey key{regionID, typeID};
+    if (m_orderReader)
+        m_orderReader->Invalidate(key);
+    const auto method = OrderCacheName(key);
+    ObjectCachedMethodID cacheID("marketProxy", method.c_str());
+    m_cache->InvalidateCache(cacheID);
 }
 
 /** @todo take off market overhead fees */
@@ -331,120 +448,79 @@ bool MarketMgr::ExecuteBuyOrder(Client* seller, uint32 orderID, InventoryItemRef
         return false;
     }
 
-    // quantity status of seller's item vs buyer's order
-    uint8 qtyStatus(Market::QtyStatus::Invalid);
+    // NPC bids are executable at the *stored* order price. Validate the
+    // order and requested quantity before mutating or deleting any inventory.
+    if (iRef.get() == nullptr || !oInfo.isBuy || oInfo.stationID != stationID ||
+        oInfo.typeID != typeID || iRef->typeID() != typeID ||
+        quantity == 0 || quantity > iRef->quantity() || oInfo.quantity == 0) {
+        _log(MARKET__WARNING, "ExecuteBuyOrder - mismatched order/item, invalid quantity or stale bid #%u.", orderID);
+        seller->SendNotifyMsg("The market buy order or inventory quantity is no longer valid.");
+        return false;
+    }
 
-    bool shouldDeleteItem(false);
-    uint32 qtySold(0);
+    // Check corporation wallet authorization before an inventory transfer.
+    // The previous implementation checked *after* the sold item was gone.
+    if (useCorp && (
+        (accountKey == 1000 && (seller->GetCorpRole() & Corp::Role::AccountCanTake1) == 0) ||
+        (accountKey == 1001 && (seller->GetCorpRole() & Corp::Role::AccountCanTake2) == 0) ||
+        (accountKey == 1002 && (seller->GetCorpRole() & Corp::Role::AccountCanTake3) == 0) ||
+        (accountKey == 1003 && (seller->GetCorpRole() & Corp::Role::AccountCanTake4) == 0) ||
+        (accountKey == 1004 && (seller->GetCorpRole() & Corp::Role::AccountCanTake5) == 0) ||
+        (accountKey == 1005 && (seller->GetCorpRole() & Corp::Role::AccountCanTake6) == 0) ||
+        (accountKey == 1006 && (seller->GetCorpRole() & Corp::Role::AccountCanTake7) == 0))) {
+        throw UserError("CrpAccessDenied").AddFormatValue(
+            "reason", new PyString("You do not have access to that wallet"));
+    }
 
-    if (iRef->quantity() == oInfo.quantity) {
-        qtyStatus = Market::QtyStatus::Complete;
-        qtySold = oInfo.quantity;
+    // The item stack may be larger than the quantity entered in the client.
+    // Only consume what the player requested and what the bid can still buy.
+    const uint32 qtySold = std::min(quantity, oInfo.quantity);
+    const bool orderConsumed = (qtySold == oInfo.quantity);
+    const bool wholeStack = (qtySold == iRef->quantity());
+    bool shouldDeleteItem = false;
 
-        _log(MARKET__TRACE, "ExecuteBuyOrder - order is Complete");
-
-        if (isPlayer) {
-            _log(MARKET__TRACE, "ExecuteBuyOrder - is player");
-
-            // use the "owner change" packet to alert the buyer of the new item
-            iRef->Donate(oInfo.ownerID, stationID, flagHangar, true);
-        } else if (isCorp) {
-            _log(MARKET__TRACE, "ExecuteBuyOrder - is corp");
-
-            // use the "owner change" packet to alert the buyer of the new item
-            iRef->Donate(oInfo.ownerID, stationID, flagCorpMarket, true);
-        } else if (isTraderJoe || isTrader) {
-            // Trader joe is a placeholder ID that deletes every item sold to
-            // him. Other trader accounts behave similarly to Trader Joe, but we
-            // keep valid journal entries for them
-            _log(MARKET__TRACE, "ExecuteBuyOrder - trader or trader joe encountered");
-
+    if (isTraderJoe || isTrader) {
+        // NPC buyers consume items (no phantom NPC hangar inventory).
+        if (wholeStack) {
             shouldDeleteItem = true;
         } else {
-            _log(MARKET__TRACE, "ExecuteBuyOrder - unhandled edge case");
+            iRef->AlterQuantity(-static_cast<int32>(qtySold), true);
         }
-
-    } else if (iRef->quantity() > oInfo.quantity) {
-        // The seller is selling more items than the buy order is bidding for.
-        qtyStatus = Market::QtyStatus::Over;
-        qtySold = oInfo.quantity;
-
-        _log(MARKET__TRACE, "ExecuteBuyOrder - order is Over");
-
-        if (isTraderJoe || isTrader) {
-            // NPC trader joe is a blackhole, just subtract the amount of items
-            // we're selling to him and call it a day. Also applies to other
-            // trader NPCs.
-            iRef->AlterQuantity(-oInfo.quantity, true);
-        } else {
-            _log(MARKET__TRACE, "ExecuteBuyOrder - buyer is something else?");
-
-            InventoryItemRef siRef = iRef->Split(oInfo.quantity);
-            if (siRef.get() == nullptr) {
-                _log(MARKET__ERROR, "ExecuteBuyOrder - Failed to split %u %s.", siRef->itemID(), siRef->name());
+    } else if (isPlayer || isCorp) {
+        // Split only the sold portion. Never donate a full stack when the
+        // player requested fewer units than the inventory item contains.
+        InventoryItemRef sold = iRef;
+        if (!wholeStack) {
+            sold = iRef->Split(qtySold);
+            if (sold.get() == nullptr) {
+                _log(MARKET__ERROR, "ExecuteBuyOrder - failed to split item %u.", iRef->itemID());
                 return false;
             }
-
-            // use the "owner change" packet to alert the buyer of the new item
-            if (isPlayer) {
-                siRef->Donate(oInfo.ownerID, stationID, flagHangar, true);
-            } else if (isCorp) {
-                siRef->Donate(oInfo.ownerID, stationID, flagCorpMarket, true);
-            }
         }
+        sold->Donate(oInfo.ownerID, stationID, isCorp ? flagCorpMarket : flagHangar, true);
     } else {
-        // The seller is selling fewer items than the buy order is bidding for.
-        qtyStatus = Market::QtyStatus::Under;
-        qtySold = iRef->quantity();
-
-        _log(MARKET__TRACE, "ExecuteBuyOrder - order is Under");
-
-        // use the "owner change" packet to alert the buyer of the new item
-        if (isPlayer) {
-            iRef->Donate(oInfo.ownerID, stationID, flagHangar, true);
-        } else if (isCorp) {
-            iRef->Donate(oInfo.ownerID, stationID, flagCorpMarket, true);
-        } else if (isTraderJoe || isTrader) {
-            shouldDeleteItem = true;
-        }
+        _log(MARKET__ERROR, "ExecuteBuyOrder - buyer type not supported for order #%u.", orderID);
+        return false;
     }
 
-    float money = price * qtySold;
+    // The NPC bid is at 100% reference price; the incoming client's limit
+    // price must not reduce the actual NPC payout. Keep prior player/corp
+    // settlement behavior unchanged for this focused patch.
+    const double executionPrice = (isTraderJoe || isTrader) ? oInfo.price : price;
+    const double money = executionPrice * qtySold;
+    const uint8 level = seller->GetChar()->GetSkillLevel(EvESkill::Accounting);
+    const double tax = EvEMath::Market::SalesTax(sConfig.market.salesTax, level) * money;
+
+    if (shouldDeleteItem)
+        iRef->Delete();
+
     std::string reason = "DESC:  Buying items in ";
     reason += stDataMgr.GetStationName(stationID).c_str();
-    uint32 sellerWalletOwnerID = 0;
-    uint8 level = seller->GetChar ()->GetSkillLevel (EvESkill::Accounting);
-    float tax = EvEMath::Market::SalesTax (sConfig.market.salesTax, level) * money;
 
-    // Note: The original item that was for sale still has not been deleted up
-    // until this point, because we still might need data from it to do some of
-    // the above calculations.
-    if (shouldDeleteItem) {
-        iRef->Delete();
-    }
-
-    // make sure the user has permissions to take money from the corporation account
-    if (useCorp) {
-        if (
-            (accountKey == 1000 && (seller->GetCorpRole () & Corp::Role::AccountCanTake1) == 0) ||
-            (accountKey == 1001 && (seller->GetCorpRole () & Corp::Role::AccountCanTake2) == 0) ||
-            (accountKey == 1002 && (seller->GetCorpRole () & Corp::Role::AccountCanTake3) == 0) ||
-            (accountKey == 1003 && (seller->GetCorpRole () & Corp::Role::AccountCanTake4) == 0) ||
-            (accountKey == 1004 && (seller->GetCorpRole () & Corp::Role::AccountCanTake5) == 0) ||
-            (accountKey == 1005 && (seller->GetCorpRole () & Corp::Role::AccountCanTake6) == 0) ||
-            (accountKey == 1006 && (seller->GetCorpRole () & Corp::Role::AccountCanTake7) == 0)
-        ) {
-            throw UserError("CrpAccessDenied").AddFormatValue ("reason", new PyString ("You do not have access to that wallet"));
-        }
-
-        sellerWalletOwnerID = seller->GetCorporationID();
-
-        _log(MARKET__DEBUG, "ExecuteBuyOrder - Seller is Corp: Price: %.2f, Tax: %.2f", money, tax);
-    } else {
-        sellerWalletOwnerID = seller->GetCharacterID();
-
-        _log(MARKET__DEBUG, "ExecuteBuyOrder - Seller is Player: Price: %.2f, Tax: %.2f", money, tax);
-    }
+    // Wallet role permissions were checked before mutating inventory.
+    uint32 sellerWalletOwnerID = useCorp ? seller->GetCorporationID() : seller->GetCharacterID();
+    _log(MARKET__DEBUG, "ExecuteBuyOrder - Seller is %s: Price: %.2f, Tax: %.2f",
+         useCorp ? "Corp" : "Player", money, tax);
 
     AccountService::TransferFunds (
         sellerWalletOwnerID,
@@ -498,7 +574,7 @@ bool MarketMgr::ExecuteBuyOrder(Client* seller, uint32 orderID, InventoryItemRef
     data.isCorp         = useCorp;
     data.memberID       = seller->GetCharacterID(); // TODO: change this to the corp member ID if useCorp is 1?
     data.clientID       = oInfo.ownerID;
-    data.price          = price;
+    data.price          = executionPrice;
     data.quantity       = qtySold;
     data.stationID      = stationID;
     data.regionID       = sDataMgr.GetStationRegion(stationID);
@@ -519,7 +595,7 @@ bool MarketMgr::ExecuteBuyOrder(Client* seller, uint32 orderID, InventoryItemRef
 
     // update the buyer's original order to reflect the updated amount of items
     // for purchase
-    if (qtyStatus == Market::QtyStatus::Under) {
+    if (!orderConsumed) {
         uint32 newQty(oInfo.quantity - qtySold);
 
         _log(MARKET__TRACE, "ExecuteBuyOrder - Partially satisfied order #%u, altering quantity to %u.", orderID, newQty);

@@ -106,7 +106,11 @@ public:
 
     bool IsNull( uint32 index ) const { return ( NULL == GetText( index ) ); }
 
-    const char* GetText( uint32 index ) const { return mRow[ index ]; }
+    const char* GetText( uint32 index ) const {
+        if (mRow == nullptr || mResult == nullptr || index >= mResult->ColumnCount())
+            return nullptr;
+        return mRow[index];
+    }
     int32 GetInt( uint32 index ) const;
     bool GetBool( uint32 index ) const;
     uint32 GetUInt( uint32 index ) const;
@@ -135,13 +139,16 @@ protected:
 };
 
 class DBcore
-: public Singleton<DBcore>
 {
 public:
     enum eStatus { Closed, Connected, Error };
 
     DBcore();
-    ~DBcore() { /* do nothing here */ }
+    ~DBcore();
+    static DBcore& get();
+
+    DBcore(const DBcore&) = delete;
+    DBcore& operator=(const DBcore&) = delete;
 
     void    Close();
     void    Initialize(std::string host, std::string user, std::string password, std::string database, bool compress=false, bool SSL=false,
@@ -176,7 +183,7 @@ protected:
 
     void Connect(uint* errnum = 0, char* errbuf = 0);
 
-    bool Reconnect();
+    bool ReconnectLocked();
     //void CallShutdown();
 
 private:
