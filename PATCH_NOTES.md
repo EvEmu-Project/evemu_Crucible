@@ -1,5 +1,14 @@
 # Live Patch Notes — xrizonx/evemu_Crucible
 
+## 13 December 2026 — Synchronize maintenance contribution into master and prepare upstream review
+
+- Integrated `contrib/upstream-crucible-maintenance-2026-11-15` into current fork `master` through internal [PR #54](https://github.com/xrizonx/evemu_Crucible/pull/54), merge commit `3762ca6f609b9aa06ad36536dd0503bcace83022`. The older contribution branch was 26 commits ahead and 119 behind master; it was reconciled additively rather than used to replace newer master history.
+- Preserved master’s manual-only/self-hosted Windows workflow and stronger MariaDB healthcheck. Merged the 100M mineral/ore/ice NPC seed policy with master’s category-25 classification and ordinary 10T escrow ceiling, added its explicit 10M ISK/unit buy-side safety ceiling, and expanded MariaDB fixtures/source guards.
+- Imported the market lookup index migration, bounded Trader Joe expiry batching, Docker/MariaDB performance notes, NPC market policy notes, historical reviewer dossiers and developer handover. Added the current [upstream master review](docs/UPSTREAM_MASTER_REVIEW_2026-12-13.md) and [copy-ready upstream PR description](docs/UPSTREAM_PR_MASTER_DESCRIPTION_2026-12-13.md).
+- The former upstream [PR #335](https://github.com/EvEmu-Project/evemu_Crucible/pull/335) was closed **without merging**. The new submission is intended to use fork `master` as head and upstream `master` as base. GitHub integration permissions prevented this session from creating a PR in the upstream-owned repository; use the documented compare page and description draft to open it.
+- At the synchronization commit, fork master compared as **910 commits ahead, 0 behind, 300 changed paths, +13,981/-1,005** against upstream master. This is cumulative fork history, not the size of the maintenance-only change.
+- No production migration, market seed refresh, player-data mutation or deployment was executed. The combined head still requires a fresh exact-SHA Windows/Linux/Docker/MariaDB run and live Crucible client QA. Latest inspected Windows-only manual run failed at Python setup; see the current review dossier.
+
 ## 21 November 2026 — Login RPC crash
 
 - Incoming login RPCs retain their payload and arguments until dispatch completes. The decoder accepts both call envelopes and releases malformed packets safely. The outgoing login state, session changes, RPC replies and errors retain their contents independently through serialization. Movement and character-event notifications transfer their encoded tuples exactly once. The marshaling regression covers both envelope sizes, omitted and present named arguments, wrapped packets and malformed payloads.

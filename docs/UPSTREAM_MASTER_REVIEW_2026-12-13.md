@@ -38,6 +38,12 @@ The maintenance branch is older than fork master. It is integrated additively, n
 
 The upstream PR is a cumulative fork-master submission, not a narrow 26-commit patch. Live commit/file/line counts must be read from GitHub after synchronization; historical 908-commit figures are only a pre-sync baseline.
 
+### Final synchronization snapshot (13 December 2026)
+
+The maintenance integration was merged into fork master at `3762ca6f609b9aa06ad36536dd0503bcace83022` via [internal PR #54](https://github.com/xrizonx/evemu_Crucible/pull/54). GitHub's comparison at that commit reported **910 commits ahead, 0 behind, 300 changed paths, +13,981/-1,005** versus upstream master. The 26-commit maintenance branch was imported additively; the 119 newer master-only commits were retained. The current upstream submission is intended to use fork `master` as the head branch. [Copy-ready PR description](UPSTREAM_PR_MASTER_DESCRIPTION_2026-12-13.md).
+
+The previous upstream [PR #335](https://github.com/EvEmu-Project/evemu_Crucible/pull/335) is closed and unmerged. Creating a replacement PR requires permission in the upstream-owned repository; the connected GitHub integration did not have that permission during this run. Open the GitHub comparison for `EvEmu-Project:master` against `xrizonx:master` and use the linked PR description. No upstream merge or production database operation has occurred.
+
 ## 3. Changes, fixes and implementation
 
 ### A. Build, toolchain and release engineering
