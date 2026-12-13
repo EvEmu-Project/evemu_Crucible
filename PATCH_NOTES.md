@@ -40,6 +40,14 @@
 - Fixed an infinite spawn-bubble enumeration, stale marker references and leaks during system unload or partial login. Inbound packets use RAII, with empty active-grid reclamation deferred to safe teardown. [Memory and CPU audit](docs/memory-cpu-audit-2026-11-20.md)
 - Rebuilt packed-row descriptors without an invalid downcast, made scalar and string packet access alignment-safe, corrected Python container and descriptor ownership, and added an XML parser base destructor. Linux ASan/UBSan became a release prerequisite alongside Windows, Linux, Docker and MariaDB. Native MariaDB discovery avoids unnecessary dependency downloads.
 
+## 19 November 2026 — Docker/MariaDB market lookup and Trader Joe maintenance
+
+- Added four optional, additive composite indexes for regional order books, station asks, system asks and owner/expiry scans. The migration is idempotent and has an index-only rollback; it does not rewrite orders, prices, volume or player balances.
+- Trader Joe now runs expiry cleanup once per refresh and batches candidate deletes in groups of 128, rechecking owner, order-size exclusion and expiry at delete time.
+- Docker Compose waits for MariaDB InnoDB readiness before starting the server. The current master healthcheck (5-second interval, 24 retries and a 1-minute server stop grace period) is retained because it is stricter than the older contribution-branch timing.
+- Added Windows/Linux source guards and MariaDB fixture coverage for index idempotence, query plans, order preservation and market seed policy. These checks establish structural correctness, not a measured production latency improvement. No live migration or seed refresh is performed by this source change.
+- See [Docker/MariaDB market performance investigation](docs/DOCKER_MARKET_PERFORMANCE_2026-11-19.md) and [100M ore/mineral/ice order policy](docs/NPC_ORE_MINERAL_100M_ORDERS_2026-11-18.md).
+
 ## 19 November 2026 — Warp, stargate jumps and docking verified in game
 
 - **Complete.** The operator confirmed in the Crucible client that warp animations play, stargate jumps complete and display correctly, and docking works with the updated build. [PR #43](https://github.com/xrizonx/evemu_Crucible/pull/43)
