@@ -11,7 +11,7 @@
   <img alt="Docker" src="https://img.shields.io/badge/Docker-Build-2496ED?logo=docker&logoColor=white" />
 </p>
 
-[Source](https://github.com/xrizonx/evemu_Crucible) · [CI builds](https://github.com/xrizonx/evemu_Crucible/actions/workflows/build-release.yml) · [Report a bug / Issues](https://github.com/xrizonx/evemu_Crucible/issues) · [Full patch notes](PATCH_NOTES.md) · [Stability worklog](STABILITY_WORKLOG.md) · [Database guide](sql/README.md)
+[Source](https://github.com/xrizonx/evemu_Crucible) · [CI builds](https://github.com/xrizonx/evemu_Crucible/actions/workflows/build-release.yml) · [Report a bug / Issues](https://github.com/xrizonx/evemu_Crucible/issues) · [Full patch notes](PATCH_NOTES.md) · [Upstream master contribution review](docs/UPSTREAM_MASTER_REVIEW_2026-12-13.md) · [Stability worklog](STABILITY_WORKLOG.md) · [Database guide](sql/README.md)
 
 EVEmu is an educational, work-in-progress EVE Online server emulator based on [upstream EVEmu Crucible](https://github.com/EvEmu-Project/evemu_Crucible). It is intended for local development and testing, not public or production hosting.
 

@@ -552,8 +552,10 @@ WHERE LOWER(COALESCE(mg.metaGroupName, '')) IN ('officer', 'deadspace', 'faction
      0
  FROM (
      SELECT priced.stationId, priced.regionID, priced.solarSystemID, priced.typeID, priced.referencePrice,
-            LEAST(priced.standardQuantity,
-                  GREATEST(1, FLOOR(10000000000000.00 / priced.referencePrice))) AS quantity
+            CASE WHEN priced.standardQuantity = 100000000 THEN 100000000
+                 ELSE LEAST(priced.standardQuantity,
+                            GREATEST(1, FLOOR(10000000000000.00 / priced.referencePrice)))
+            END AS quantity
      FROM (
          SELECT st.stationId, st.regionID, st.solarSystemID,
                 it.typeID,
@@ -573,6 +575,7 @@ WHERE LOWER(COALESCE(mg.metaGroupName, '')) IN ('officer', 'deadspace', 'faction
          WHERE it.published = 1 AND it.marketGroupID IS NOT NULL
      ) AS priced
      WHERE priced.referencePrice <= 10000000000000.00
+       AND (priced.standardQuantity <> 100000000 OR priced.referencePrice <= 10000000.00)
  ) AS eligible
  LEFT JOIN tExistingNPCBuySeed AS existing
      ON existing.stationID = eligible.stationId
